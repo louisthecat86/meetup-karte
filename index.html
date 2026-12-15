@@ -147,6 +147,25 @@ function query(url, filter, ms){
   });
 }
 
+// Relays kappen eine Anfrage oft bei ~500 Ereignissen und liefern nur die
+// neuesten. kind 30079 nutzen auch andere Apps — ohne Zurueckblaettern blieben
+// von Einundzwanzig nur ein paar uebrig. Daher: seitenweise mit `until`, bis
+// keine neuen Ereignisse mehr kommen (mit Zeit- und Seitengrenze).
+async function queryAll(url, filter, budgetMs, onPage){
+  const seen = new Set(), out = []; let until, ok = false; const t0 = Date.now();
+  for (let page = 0; page < 80 && Date.now() - t0 < budgetMs; page++) {
+    const f = {...filter, limit: 500}; if (until !== undefined) f.until = until;
+    const r = await query(url, f, 9000);
+    if (!r.out.length) { ok = ok || r.ok; break; }
+    ok = true; let fresh = 0, minT = Infinity;
+    for (const ev of r.out) { minT = Math.min(minT, ev.created_at || 0); if (!seen.has(ev.id)) { seen.add(ev.id); out.push(ev); fresh++; } }
+    onPage && onPage(fresh);
+    if (!fresh || r.out.length < 20) break;
+    until = minT;
+  }
+  return {ok, out};
+}
+
 async function loadPortal(){
   try {
     const r = await Promise.race([fetch(PORTAL), new Promise((_, j) => setTimeout(() => j(0), 6000))]);
@@ -170,13 +189,15 @@ function parse(events){
     const k = ev.pubkey + '|' + d, prev = latest.get(k);
     if (!prev || prev.created_at < ev.created_at) latest.set(k, ev);
   }
-  const att = [];
+  const att = []; const st = {total: events.length, unique: latest.size, meetup: 0, event: 0, other: 0, eventPeople: new Set()};
+  S.stats = st;
   for (const ev of latest.values()) {
     let c = {}; try { c = JSON.parse(ev.content || '{}'); } catch (e) {}
     const key = String(c.event || (ev.tags.find(t => t[0] === 'd') || [])[1] || '');
-    if (key.startsWith('ev|')) continue; // Events zählen nicht als Begegnung
+    if (key.startsWith('ev|')) { st.event++; st.eventPeople.add(ev.pubkey); continue; } // Events zählen nicht als Begegnung
     const m = /^(.+)-(\d{4}-\d{2}-\d{2})(?:@.*)?$/.exec(key);
-    if (!m || m[1].startsWith('-') || PLACEHOLDER.has(m[1])) continue;
+    if (!m || m[1].startsWith('-') || PLACEHOLDER.has(m[1])) { st.other++; continue; }
+    st.meetup++;
     const label = String(c.meetup || '').replace(/,\s*[A-Z]{2}$/, '').trim();
     att.push({pk: ev.pubkey, slug: m[1], date: m[2], session: key, label});
   }
@@ -186,7 +207,10 @@ function parse(events){
 async function loadLive(){
   if (!('WebSocket' in window)) throw new Error('kein WebSocket');
   const portal = loadPortal();
-  const res = await Promise.all(RELAYS.map(u => query(u, {kinds: [30079], limit: 5000}, 9000)));
+  let got = 0;
+  const tick = n => { got += n; $('statusText').textContent = `Lade Teilnahmen von den Relays … ${got.toLocaleString('de-DE')} Ereignisse`; };
+  const res = await Promise.all(RELAYS.map(u => queryAll(u, {kinds: [30079]}, 45000, tick)));
+  S.perRelay = res.map(r => r.out.length);
   const ok = res.filter(r => r.ok).length;
   if (!ok) throw new Error('keine Relays');
   await portal;
@@ -337,8 +361,12 @@ function renderHead(){
   $('title').innerHTML = people.size ? `<em>${people.size}</em> Bitcoiner, <em>${cities.size}</em> Meetups, <em>${pairs.toLocaleString('de-DE')}</em> Begegnungen` : 'Noch keine veröffentlichten Teilnahmen';
   const st = $('status');
   st.className = 'status ' + S.mode;
+  if (S.mode === 'live') st.title = `Je Relay geladen: ${RELAYS.map((r, i) => r.replace('wss://', '') + ' ' + (S.perRelay?.[i] ?? 0)).join(', ')} · ` +
+    `${S.stats.unique} verschiedene Ereignisse, ${S.stats.meetup} Meetups, ${S.stats.event} Events (${S.stats.eventPeople.size} Personen), ${S.stats.other} anderes Format`;
   $('statusText').textContent = S.mode === 'live'
-    ? `Live · ${S.relaysOk} von ${RELAYS.length} Relays · Stand ${S.at.toLocaleTimeString('de-DE', {hour: '2-digit', minute: '2-digit'})}`
+    ? `Live · ${S.relaysOk} von ${RELAYS.length} Relays · ${S.stats.meetup.toLocaleString('de-DE')} Meetup-Teilnahmen` +
+      (S.stats.event ? ` · ${S.stats.event.toLocaleString('de-DE')} Event-Teilnahmen (nicht auf der Karte)` : '') +
+      ` · Stand ${S.at.toLocaleTimeString('de-DE', {hour: '2-digit', minute: '2-digit'})}`
     : 'Beispieldaten · erfundene Personen. Auf einer eigenen Domain lädt die Seite die echten Teilnahmen.';
 }
 
